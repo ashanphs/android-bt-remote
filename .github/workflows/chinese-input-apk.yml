@@ -29,15 +29,29 @@ jobs:
           git config --global user.email 'github-actions[bot]@users.noreply.github.com'
           chmod +x ./build.sh ./src/gradlew
           ./build.sh
+          mkdir -p "$HOME/.android"
+          if [ ! -f "$HOME/.android/debug.keystore" ]; then
+            keytool -genkeypair -v \
+              -keystore "$HOME/.android/debug.keystore" \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US" >/dev/null
+          fi
+          cat > src/local.properties <<EOF
+          storeFile=$HOME/.android/debug.keystore
+          storePassword=android
+          keyAlias=androiddebugkey
+          keyPassword=android
+          EOF
 
-      - name: Test and build debug APK
+      - name: Test and build release APK
         run: |
           cd src
-          ./gradlew testDefaultDebugUnitTest assembleDefaultDebug --stacktrace
+          ./gradlew testDefaultDebugUnitTest assembleDefaultRelease --stacktrace
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: BtRemote-Chinese-debug
-          path: src/app/build/outputs/apk/default/debug/app-default-debug.apk
+          name: BtRemote-Chinese-release
+          path: src/app/build/outputs/apk/default/release/app-default-release.apk
           if-no-files-found: error
