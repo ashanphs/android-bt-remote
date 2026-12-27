@@ -1,0 +1,518 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ashanphs <ashanphs@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 15:00:00 +0800
+Subject: [PATCH] Add Chinese direct input via optional PC helper
+
+Add a Chinese direct-input toggle to the virtual keyboard sheet. It discovers
+BtRemoteChineseHelper.exe on the local network over UDP, sends UTF-8 text over
+TCP, and lets the Windows helper insert it with SendInput Unicode events. The
+existing Bluetooth HID keyboard/mouse behavior is unchanged.
+
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -26,6 +26,7 @@
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
++    <uses-permission android:name="android.permission.INTERNET" />
+ 
+     <application
+         android:name=".BtRemoteApplication"
+diff --git a/app/src/main/java/com/atharok/btremote/data/network/ChineseInputClient.kt b/app/src/main/java/com/atharok/btremote/data/network/ChineseInputClient.kt
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/java/com/atharok/btremote/data/network/ChineseInputClient.kt
+@@ -0,0 +1,149 @@
++package com.atharok.btremote.data.network
++
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.withContext
++import java.io.BufferedReader
++import java.io.InputStreamReader
++import java.io.OutputStreamWriter
++import java.net.DatagramPacket
++import java.net.DatagramSocket
++import java.net.InetAddress
++import java.net.InetSocketAddress
++import java.net.NetworkInterface
++import java.net.Socket
++import java.net.SocketTimeoutException
++import java.nio.charset.StandardCharsets
++import java.util.Base64
++
++data class ChineseInputEndpoint(
++    val host: String,
++    val port: Int,
++    val token: String,
++    val name: String
++)
++
++object ChineseInputProtocol {
++    const val DISCOVERY_PORT = 39877
++    const val DISCOVERY_REQUEST = "BTREMOTE_DISCOVER_V1"
++    const val DISCOVERY_RESPONSE_PREFIX = "BTREMOTE_HELPER_V1 "
++    private const val SEND_PREFIX = "BTREMOTE1 "
++    private const val TOKEN_REGEX = "^[0-9a-f]{16}$"
++
++    fun buildSendLine(token: String, text: String): String {
++        val encoded = Base64.getEncoder().encodeToString(text.toByteArray(StandardCharsets.UTF_8))
++        return "$SEND_PREFIX$token $encoded\n"
++    }
++
++    /**
++     * Parses the discovery reply sent by BtRemoteChineseHelper.exe.
++     * The host address is taken from the UDP packet itself.
++     */
++    fun parseDiscoveryResponse(message: String, host: String): ChineseInputEndpoint? {
++        val parts = message.trim().split(' ', limit = 4)
++        if (parts.size != 4 || parts[0] + " " != DISCOVERY_RESPONSE_PREFIX) return null
++        val port = parts[1].toIntOrNull() ?: return null
++        if (port !in 1..65535) return null
++        if (!Regex(TOKEN_REGEX).matches(parts[2])) return null
++        val name = try {
++            String(Base64.getDecoder().decode(parts[3]), StandardCharsets.UTF_8)
++        } catch (_: IllegalArgumentException) {
++            return null
++        }
++        if (host.isBlank() || name.isBlank()) return null
++        return ChineseInputEndpoint(host = host, port = port, token = parts[2], name = name)
++    }
++}
++
++object ChineseInputClient {
++    private const val DISCOVERY_TIMEOUT_MILLIS = 2500L
++    private const val SOCKET_TIMEOUT_MILLIS = 2500
++
++    /**
++     * Finds the first PC helper on the local network using a UDP broadcast.
++     * Returns null when no helper responds before the timeout.
++     */
++    suspend fun discover(timeoutMillis: Long = DISCOVERY_TIMEOUT_MILLIS): ChineseInputEndpoint? =
++        withContext(Dispatchers.IO) {
++            val request = ChineseInputProtocol.DISCOVERY_REQUEST.toByteArray(StandardCharsets.UTF_8)
++            val targets = linkedSetOf<InetAddress>()
++            try {
++                targets.add(InetAddress.getByName("255.255.255.255"))
++                val interfaces = NetworkInterface.getNetworkInterfaces()
++                while (interfaces.hasMoreElements()) {
++                    val networkInterface = interfaces.nextElement()
++                    if (!networkInterface.isUp || networkInterface.isLoopback) continue
++                    for (interfaceAddress in networkInterface.interfaceAddresses) {
++                        interfaceAddress.broadcast?.let { targets.add(it) }
++                    }
++                }
++            } catch (_: Exception) {
++                // The limited broadcast address above is enough on most Wi-Fi networks.
++            }
++
++            DatagramSocket().use { socket ->
++                socket.broadcast = true
++                socket.soTimeout = 250
++                for (target in targets) {
++                    try {
++                        socket.send(
++                            DatagramPacket(
++                                request,
++                                request.size,
++                                target,
++                                ChineseInputProtocol.DISCOVERY_PORT
++                            )
++                        )
++                    } catch (_: Exception) {
++                        // Try the remaining interfaces/broadcast addresses.
++                    }
++                }
++
++                val deadline = System.currentTimeMillis() + timeoutMillis
++                val buffer = ByteArray(1024)
++                while (System.currentTimeMillis() < deadline) {
++                    val packet = DatagramPacket(buffer, buffer.size)
++                    try {
++                        socket.receive(packet)
++                    } catch (_: SocketTimeoutException) {
++                        continue
++                    } catch (_: Exception) {
++                        return@withContext null
++                    }
++                    val message = String(packet.data, packet.offset, packet.length, StandardCharsets.UTF_8)
++                    val endpoint = ChineseInputProtocol.parseDiscoveryResponse(
++                        message,
++                        packet.address?.hostAddress.orEmpty()
++                    )
++                    if (endpoint != null) return@withContext endpoint
++                }
++            }
++            null
++        }
++
++    /**
++     * Sends UTF-8 text to the helper, which inserts it into the active window.
++     */
++    suspend fun sendText(
++        endpoint: ChineseInputEndpoint,
++        text: String,
++        shouldSendEnter: Boolean
++    ): Boolean = withContext(Dispatchers.IO) {
++        val payload = if (shouldSendEnter) "$text\n" else text
++        try {
++            Socket().use { socket ->
++                socket.connect(InetSocketAddress(endpoint.host, endpoint.port), SOCKET_TIMEOUT_MILLIS)
++                socket.soTimeout = SOCKET_TIMEOUT_MILLIS
++                OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8).apply {
++                    write(ChineseInputProtocol.buildSendLine(endpoint.token, payload))
++                    flush()
++                }
++                val response = BufferedReader(
++                    InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8)
++                ).readLine()
++                response == "OK"
++            }
++        } catch (_: Exception) {
++            false
++        }
++    }
++}
+diff --git a/app/src/main/java/com/atharok/btremote/ui/views/keyboard/VirtualKeyboard.kt b/app/src/main/java/com/atharok/btremote/ui/views/keyboard/VirtualKeyboard.kt
+--- a/app/src/main/java/com/atharok/btremote/ui/views/keyboard/VirtualKeyboard.kt
++++ b/app/src/main/java/com/atharok/btremote/ui/views/keyboard/VirtualKeyboard.kt
+@@ -7,21 +7,27 @@
+ import androidx.compose.foundation.layout.fillMaxWidth
+ import androidx.compose.foundation.layout.ime
+ import androidx.compose.foundation.layout.padding
++import androidx.compose.foundation.layout.size
+ import androidx.compose.foundation.layout.wrapContentHeight
+ import androidx.compose.foundation.shape.CircleShape
+ import androidx.compose.foundation.shape.RoundedCornerShape
+ import androidx.compose.foundation.text.KeyboardActions
+ import androidx.compose.foundation.text.KeyboardOptions
++import androidx.compose.material3.CircularProgressIndicator
+ import androidx.compose.material3.Icon
+ import androidx.compose.material3.IconButton
+ import androidx.compose.material3.LocalContentColor
+ import androidx.compose.material3.MaterialTheme
+ import androidx.compose.material3.OutlinedTextField
++import androidx.compose.material3.Text
+ import androidx.compose.runtime.Composable
+ import androidx.compose.runtime.CompositionLocalProvider
+ import androidx.compose.runtime.LaunchedEffect
++import androidx.compose.runtime.getValue
+ import androidx.compose.runtime.mutableStateOf
+ import androidx.compose.runtime.remember
++import androidx.compose.runtime.rememberCoroutineScope
++import androidx.compose.runtime.setValue
+ import androidx.compose.ui.Alignment
+ import androidx.compose.ui.Modifier
+ import androidx.compose.ui.focus.FocusRequester
+@@ -29,19 +35,28 @@
+ import androidx.compose.ui.input.key.KeyEventType
+ import androidx.compose.ui.input.key.onPreviewKeyEvent
+ import androidx.compose.ui.input.key.type
++import androidx.compose.ui.platform.LocalContext
+ import androidx.compose.ui.platform.LocalLayoutDirection
+ import androidx.compose.ui.res.dimensionResource
+ import androidx.compose.ui.res.stringResource
++import androidx.compose.ui.semantics.contentDescription
++import androidx.compose.ui.semantics.semantics
++import androidx.compose.ui.text.font.FontWeight
+ import androidx.compose.ui.text.input.ImeAction
+ import androidx.compose.ui.unit.Dp
+ import androidx.compose.ui.unit.LayoutDirection
++import androidx.compose.ui.unit.dp
++import androidx.compose.ui.unit.sp
+ import com.atharok.btremote.R
+ import com.atharok.btremote.common.utils.AppIcons
+ import com.atharok.btremote.common.utils.REMOTE_INPUT_NONE
++import com.atharok.btremote.data.network.ChineseInputClient
++import com.atharok.btremote.data.network.ChineseInputEndpoint
+ import com.atharok.btremote.domain.entities.remoteInput.RemoteButtonProperties
+ import com.atharok.btremote.domain.entities.remoteInput.keyboard.virtualKeyboard.VirtualKeyboardLayout
+ import com.atharok.btremote.ui.components.customButtons.RemoteIconSurfaceButton
+ import com.atharok.btremote.ui.theme.surfaceElevationHigh
++import kotlinx.coroutines.launch
+ 
+ @Composable
+ fun VirtualKeyboardModalBottomSheet(
+@@ -60,22 +75,95 @@
+         val focusRequester = remember { FocusRequester() }
+         val textState = remember { mutableStateOf("") }
+         val directInputState = remember { mutableStateOf(false) }
++        val context = LocalContext.current
++        val coroutineScope = rememberCoroutineScope()
++        var chineseEndpoint by remember { mutableStateOf<ChineseInputEndpoint?>(null) }
++        var chineseConnecting by remember { mutableStateOf(false) }
++        var chineseSending by remember { mutableStateOf(false) }
++        var chineseMessage by remember { mutableStateOf<String?>(null) }
++        var chineseError by remember { mutableStateOf(false) }
++        val connectingMessage = stringResource(R.string.chinese_input_connecting)
++        val notFoundMessage = stringResource(R.string.chinese_input_not_found)
++        val failedMessage = stringResource(R.string.chinese_input_failed)
+ 
+         LaunchedEffect(Unit) {
+             focusRequester.requestFocus()
+         }
+ 
++        fun sendTextAndClear(text: String, shouldSendEnter: Boolean) {
++            val endpoint = chineseEndpoint
++            if (endpoint == null) {
++                sendTextReport(text, shouldSendEnter)
++                if (mustClearInputField) textState.value = ""
++                return
++            }
++            if (chineseSending) return
++
++            chineseSending = true
++            chineseError = false
++            coroutineScope.launch {
++                val sent = ChineseInputClient.sendText(endpoint, text, shouldSendEnter)
++                chineseSending = false
++                if (sent) {
++                    chineseMessage = context.getString(R.string.chinese_input_connected, endpoint.name)
++                    if (mustClearInputField) textState.value = ""
++                } else {
++                    chineseEndpoint = null
++                    chineseError = true
++                    chineseMessage = failedMessage
++                }
++            }
++        }
++
++        fun toggleChineseInput() {
++            if (chineseConnecting || chineseSending) return
++            if (chineseEndpoint != null) {
++                chineseEndpoint = null
++                chineseMessage = null
++                chineseError = false
++                return
++            }
++
++            directInputState.value = false
++            chineseConnecting = true
++            chineseError = false
++            chineseMessage = connectingMessage
++            coroutineScope.launch {
++                val endpoint = ChineseInputClient.discover()
++                chineseConnecting = false
++                if (endpoint != null) {
++                    chineseEndpoint = endpoint
++                    chineseMessage = context.getString(R.string.chinese_input_connected, endpoint.name)
++                } else {
++                    chineseError = true
++                    chineseMessage = notFoundMessage
++                }
++            }
++        }
++
+         StatelessKeyboardView(
+-            mustClearInputField = mustClearInputField,
+             focusRequester = focusRequester,
+             text = textState.value,
+             onTextChange = {
+                 textState.value = it
+             },
+             sendKeyboardKeyReport = sendKeyboardKeyReport,
+-            sendTextReport = sendTextReport,
++            sendTextReport = { text, shouldSendEnter -> sendTextAndClear(text, shouldSendEnter) },
+             directInputMode = directInputState.value,
+-            onDirectInputModeChange = { directInputState.value = it },
++            onDirectInputModeChange = {
++                if (it) {
++                    chineseEndpoint = null
++                    chineseMessage = null
++                    chineseError = false
++                }
++                directInputState.value = it
++            },
++            chineseActive = chineseEndpoint != null,
++            chineseConnecting = chineseConnecting,
++            chineseSending = chineseSending,
++            chineseMessage = chineseMessage,
++            chineseError = chineseError,
++            onChineseInputClick = { toggleChineseInput() },
+             virtualKeyboardLayout = virtualKeyboardLayout,
+             modifier = Modifier
+                 .fillMaxWidth()
+@@ -87,7 +175,6 @@
+ 
+ @Composable
+ private fun StatelessKeyboardView(
+-    mustClearInputField: Boolean,
+     focusRequester: FocusRequester,
+     text: String,
+     onTextChange: (String) -> Unit,
+@@ -95,6 +182,12 @@
+     sendTextReport: (String, Boolean) -> Unit,
+     directInputMode: Boolean,
+     onDirectInputModeChange: (Boolean) -> Unit,
++    chineseActive: Boolean,
++    chineseConnecting: Boolean,
++    chineseSending: Boolean,
++    chineseMessage: String?,
++    chineseError: Boolean,
++    onChineseInputClick: () -> Unit,
+     virtualKeyboardLayout: VirtualKeyboardLayout,
+     modifier: Modifier = Modifier
+ ) {
+@@ -111,6 +204,7 @@
+         ) {
+             IconButton(
+                 onClick = { onDirectInputModeChange(!directInputMode) },
++                enabled = !chineseConnecting && !chineseSending,
+                 modifier = Modifier.weight(1f)
+             ) {
+                 Icon(
+@@ -118,6 +212,29 @@
+                     contentDescription = stringResource(id = R.string.direct_input),
+                     tint = if (directInputMode) MaterialTheme.colorScheme.primary else LocalContentColor.current
+                 )
++            }
++
++            val chineseDescription = stringResource(id = R.string.chinese_input)
++            IconButton(
++                onClick = onChineseInputClick,
++                enabled = !chineseConnecting && !chineseSending,
++                modifier = Modifier
++                    .weight(1f)
++                    .semantics { contentDescription = chineseDescription }
++            ) {
++                if (chineseConnecting || chineseSending) {
++                    CircularProgressIndicator(
++                        modifier = Modifier.size(20.dp),
++                        strokeWidth = 2.dp
++                    )
++                } else {
++                    Text(
++                        text = "中",
++                        fontWeight = FontWeight.Bold,
++                        fontSize = 18.sp,
++                        color = if (chineseActive) MaterialTheme.colorScheme.primary else LocalContentColor.current
++                    )
++                }
+             }
+ 
+             OutlinedTextField(
+@@ -148,11 +265,8 @@
+                 ),
+                 keyboardActions = KeyboardActions(
+                     onDone = {
+-                        if(!directInputMode) {
++                        if(!directInputMode && !chineseConnecting && !chineseSending) {
+                             sendTextReport(text, true)
+-                            if(mustClearInputField) {
+-                                onTextChange("")
+-                            }
+                         }
+                     }
+                 )
+@@ -160,14 +274,11 @@
+ 
+             IconButton(
+                 onClick = {
+-                    if(!directInputMode) {
++                    if(!directInputMode && !chineseConnecting && !chineseSending) {
+                         sendTextReport(text, false)
+-                        if(mustClearInputField) {
+-                            onTextChange("")
+-                        }
+                     }
+                 },
+-                enabled = !directInputMode,
++                enabled = !directInputMode && !chineseConnecting && !chineseSending,
+                 modifier = Modifier.weight(1f).fillMaxWidth(),
+                 shape = CircleShape
+             ) {
+@@ -176,6 +287,14 @@
+                     contentDescription = stringResource(id = R.string.send)
+                 )
+             }
++        }
++
++        chineseMessage?.let { message ->
++            Text(
++                text = message,
++                style = MaterialTheme.typography.bodySmall,
++                color = if (chineseError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
++            )
+         }
+ 
+         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+diff --git a/app/src/main/res/values-zh-rCN/strings.xml b/app/src/main/res/values-zh-rCN/strings.xml
+--- a/app/src/main/res/values-zh-rCN/strings.xml
++++ b/app/src/main/res/values-zh-rCN/strings.xml
+@@ -234,4 +234,10 @@
+     <string name="mouse_scroll_speed">滚动速度</string>
+     <string name="show_remote_buttons_in_notification">在通知中显示遥控按钮</string>
+     <string name="keyboard_arabic">阿拉伯语</string>
++    <string name="direct_input">直接输入</string>
++    <string name="chinese_input">中文直输（电脑助手）</string>
++    <string name="chinese_input_connecting">正在查找电脑端助手…</string>
++    <string name="chinese_input_connected">中文直输已连接：%1$s</string>
++    <string name="chinese_input_not_found">未找到电脑端助手。请先在电脑上运行 BtRemoteChineseHelper.exe，并让手机和电脑连接同一 Wi-Fi，然后再次点击“中”。</string>
++    <string name="chinese_input_failed">发送失败。请再次点击“中”重新连接后重试。</string>
+ </resources>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -166,6 +166,11 @@
+     <string name="keyboard_persian">Persian</string>
+     <string name="keyboard_arabic">Arabic</string>
+     <string name="direct_input">Direct Input</string>
++    <string name="chinese_input">Chinese direct input (PC helper)</string>
++    <string name="chinese_input_connecting">Looking for the PC helper…</string>
++    <string name="chinese_input_connected">Chinese direct input: %1$s</string>
++    <string name="chinese_input_not_found">PC helper not found. Run BtRemoteChineseHelper.exe on the PC, connect both devices to the same Wi-Fi, and tap 中 again.</string>
++    <string name="chinese_input_failed">Send failed. Tap 中 to reconnect, then try again.</string>
+     <string name="send">Send</string>
+     <string name="enter">Enter</string>
+     <string name="escape">Esc</string>
+diff --git a/app/src/test/java/com/atharok/btremote/data/network/ChineseInputProtocolTest.kt b/app/src/test/java/com/atharok/btremote/data/network/ChineseInputProtocolTest.kt
+new file mode 100644
+--- /dev/null
++++ b/app/src/test/java/com/atharok/btremote/data/network/ChineseInputProtocolTest.kt
+@@ -0,0 +1,46 @@
++package com.atharok.btremote.data.network
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertNotNull
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++import java.nio.charset.StandardCharsets
++import java.util.Base64
++
++class ChineseInputProtocolTest {
++
++    @Test
++    fun buildSendLine_encodesUnicodeAsUtf8Base64() {
++        val line = ChineseInputProtocol.buildSendLine("0123456789abcdef", "中文，Hello 😀\n")
++
++        assertTrue(line.startsWith("BTREMOTE1 0123456789abcdef "))
++        assertTrue(line.endsWith("\n"))
++        val encoded = line.substringAfterLast(' ').trim()
++        assertEquals("中文，Hello 😀\n", String(Base64.getDecoder().decode(encoded), StandardCharsets.UTF_8))
++    }
++
++    @Test
++    fun parseDiscoveryResponse_readsPortTokenAndComputerName() {
++        val name = Base64.getEncoder().encodeToString("我的电脑".toByteArray(StandardCharsets.UTF_8))
++        val endpoint = ChineseInputProtocol.parseDiscoveryResponse(
++            "BTREMOTE_HELPER_V1 39876 0123456789abcdef $name\n",
++            "192.168.1.25"
++        )
++
++        assertNotNull(endpoint)
++        assertEquals("192.168.1.25", endpoint!!.host)
++        assertEquals(39876, endpoint.port)
++        assertEquals("0123456789abcdef", endpoint.token)
++        assertEquals("我的电脑", endpoint.name)
++    }
++
++    @Test
++    fun parseDiscoveryResponse_rejectsMalformedOrUnsafeValues() {
++        assertNull(ChineseInputProtocol.parseDiscoveryResponse("not a helper", "192.168.1.25"))
++        assertNull(ChineseInputProtocol.parseDiscoveryResponse("BTREMOTE_HELPER_V1 99999 0123456789abcdef TmVj", "192.168.1.25"))
++        assertNull(ChineseInputProtocol.parseDiscoveryResponse("BTREMOTE_HELPER_V1 39876 wrong TmVj", "192.168.1.25"))
++        assertNull(ChineseInputProtocol.parseDiscoveryResponse("BTREMOTE_HELPER_V1 39876 0123456789abcdef !!!", "192.168.1.25"))
++        assertNull(ChineseInputProtocol.parseDiscoveryResponse("BTREMOTE_HELPER_V1 39876 0123456789abcdef TmVj", ""))
++    }
++}
