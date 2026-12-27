@@ -8,7 +8,7 @@ if (-not (Test-Path -LiteralPath $csc)) {
     throw "C# compiler not found at $csc"
 }
 
-& $csc /nologo /optimize+ /target:exe /platform:anycpu /r:System.dll "/out:$output" $source
+& $csc /nologo /optimize+ /target:winexe /platform:anycpu /r:System.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll "/out:$output" $source
 if ($LASTEXITCODE -ne 0) {
     throw "Helper compilation failed with exit code $LASTEXITCODE"
 }

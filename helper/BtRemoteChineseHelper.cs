@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Drawing;
 using System.Globalization;
 using System.IO;
 using System.Net;
@@ -9,12 +10,13 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using System.Windows.Forms;
 
 namespace BtRemoteChineseHelper
 {
     /// <summary>
-    /// Optional Windows companion for Bluetooth Remote's Chinese direct-input mode.
-    /// It receives UTF-8 text over the local network and inserts it into the active
+    /// Windows tray panel for Bluetooth Remote's Chinese direct-input mode.
+    /// Receives UTF-8 text over the local network and inserts it into the active
     /// window with SendInput(KEYEVENTF_UNICODE), which works for Chinese and emoji.
     /// </summary>
     internal static class Program
@@ -27,83 +29,124 @@ namespace BtRemoteChineseHelper
 
         private static readonly object InjectionLock = new object();
         private static readonly string Token = CreateToken();
+        private static readonly Bitmap IconBitmap = CreateIconBitmap();
+        private static readonly Icon TrayIconImage = Icon.FromHandle(IconBitmap.GetHicon());
+
         private static int _tcpPort = DefaultTcpPort;
         private static volatile bool _running = true;
+        private static volatile bool _exiting;
         private static bool _dryRun;
+        private static TcpListener _tcpListener;
+        private static UdpClient _udpClient;
+        private static HelperForm _panel;
+        private static NotifyIcon _tray;
 
+        [STAThread]
         private static int Main(string[] args)
         {
-            Console.OutputEncoding = Encoding.UTF8;
             _dryRun = Array.IndexOf(args, "--dry-run") >= 0;
-            Console.Title = "Bluetooth Remote - Chinese Input Helper";
+            bool startHidden = Array.IndexOf(args, "--tray") >= 0;
 
-            TcpListener tcp = StartTcpListener();
-            if (tcp == null)
+            _tcpListener = StartTcpListener();
+            if (_tcpListener == null)
             {
-                Console.Error.WriteLine("ERROR: Could not listen on ports 39876-39885.");
-                Console.Error.WriteLine("Close another helper instance or a program using those ports, then try again.");
+                MessageBox.Show(
+                    "无法监听端口 39876-39885。请关闭其他中文直输助手或占用这些端口的程序。",
+                    "中文直输助手", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return 2;
             }
 
-            UdpClient udp;
             try
             {
-                udp = new UdpClient(new IPEndPoint(IPAddress.Any, DiscoveryPort));
+                _udpClient = new UdpClient(new IPEndPoint(IPAddress.Any, DiscoveryPort));
             }
             catch (SocketException ex)
             {
-                Console.Error.WriteLine("ERROR: Could not listen for phone discovery on UDP port " + DiscoveryPort + ": " + ex.Message);
-                try { tcp.Stop(); } catch { }
+                MessageBox.Show(
+                    "无法监听 UDP " + DiscoveryPort.ToString(CultureInfo.InvariantCulture) + "：" + ex.Message,
+                    "中文直输助手", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                try { _tcpListener.Stop(); } catch { }
                 return 3;
             }
 
-            Thread udpThread = new Thread(delegate() { DiscoveryLoop(udp); });
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+
+            _panel = new HelperForm(
+                Token,
+                _tcpPort,
+                DiscoveryPort,
+                GetLocalIPv4Addresses(),
+                _dryRun);
+
+            _tray = new NotifyIcon();
+            _tray.Icon = TrayIconImage;
+            _tray.Text = "中文直输助手 · 双击打开";
+            _tray.Visible = true;
+            _tray.DoubleClick += delegate(object sender, EventArgs e) { ShowPanel(); };
+
+            MenuItem openItem = new MenuItem("打开面板", delegate(object sender, EventArgs e) { ShowPanel(); });
+            MenuItem copyItem = new MenuItem("复制本次配对码", delegate(object sender, EventArgs e)
+            {
+                try { Clipboard.SetText(Token); } catch { }
+            });
+            MenuItem exitItem = new MenuItem("退出", delegate(object sender, EventArgs e) { ExitApplication(); });
+            _tray.ContextMenu = new ContextMenu(new MenuItem[] { openItem, copyItem, exitItem });
+
+            Thread udpThread = new Thread(delegate() { DiscoveryLoop(_udpClient); });
             udpThread.IsBackground = true;
             udpThread.Start();
 
-            Console.WriteLine();
-            Console.WriteLine("Bluetooth Remote - Chinese Input Helper");
-            Console.WriteLine("========================================");
-            Console.WriteLine("Keep this window open while you use Chinese direct input.");
-            Console.WriteLine("On the phone: open the remote keyboard and tap the 中 button.");
-            Console.WriteLine("Type Chinese in the phone's normal input field, then tap Send.");
-            Console.WriteLine();
-            Console.WriteLine("TCP port: " + _tcpPort.ToString(CultureInfo.InvariantCulture));
-            Console.WriteLine("Discovery port: " + DiscoveryPort.ToString(CultureInfo.InvariantCulture));
-            Console.WriteLine("Pairing token (this run): " + Token);
-            Console.WriteLine("Local IPv4 addresses: " + string.Join(", ", GetLocalIPv4Addresses().ToArray()));
-            Console.WriteLine();
-            Console.WriteLine("If Windows Firewall asks, allow this program on Private networks.");
-            Console.WriteLine("The helper inserts text into whichever window is active on the PC.");
-            if (_dryRun) Console.WriteLine("DRY-RUN MODE: received text is printed, not injected.");
-            Console.WriteLine("Press Ctrl+C to quit.");
-            Console.WriteLine();
+            Thread tcpThread = new Thread(delegate() { AcceptLoop(_tcpListener); });
+            tcpThread.IsBackground = true;
+            tcpThread.Start();
 
-            Console.CancelKeyPress += delegate(object sender, ConsoleCancelEventArgs e)
+            if (!startHidden)
             {
-                e.Cancel = true;
-                _running = false;
-                try { tcp.Stop(); } catch { }
-                try { udp.Close(); } catch { }
-            };
+                ShowPanel();
+            }
+            else
+            {
+                _panel.ShowInTaskbar = false;
+            }
 
-            while (_running)
+            Application.Run();
+            return 0;
+        }
+
+        private static void ShowPanel()
+        {
+            if (_exiting) return;
+            try
             {
-                try
+                _panel.Show();
+                _panel.WindowState = FormWindowState.Normal;
+                _panel.BringToFront();
+                _panel.Activate();
+            }
+            catch
+            {
+                // The UI thread may already be shutting down.
+            }
+        }
+
+        private static void ExitApplication()
+        {
+            _exiting = true;
+            _running = false;
+            try
+            {
+                if (_tray != null)
                 {
-                    TcpClient client = tcp.AcceptTcpClient();
-                    ThreadPool.QueueUserWorkItem(delegate(object state) { HandleClient((TcpClient)state); }, client);
-                }
-                catch (SocketException)
-                {
-                    if (_running) Thread.Sleep(100);
-                }
-                catch (ObjectDisposedException)
-                {
-                    break;
+                    _tray.Visible = false;
+                    _tray.Dispose();
                 }
             }
-            return 0;
+            catch { }
+            try { if (_tcpListener != null) _tcpListener.Stop(); } catch { }
+            try { if (_udpClient != null) _udpClient.Close(); } catch { }
+            try { if (_panel != null && !_panel.IsDisposed) _panel.Close(); } catch { }
+            Application.Exit();
         }
 
         private static TcpListener StartTcpListener()
@@ -142,6 +185,35 @@ namespace BtRemoteChineseHelper
             return builder.ToString();
         }
 
+        private static Bitmap CreateIconBitmap()
+        {
+            Bitmap bitmap = new Bitmap(32, 32, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            using (Graphics g = Graphics.FromImage(bitmap))
+            {
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                g.Clear(Color.Transparent);
+                g.FillEllipse(Brushes.RoyalBlue, 1, 1, 30, 30);
+                Font font = new Font("Microsoft YaHei", 15, FontStyle.Bold, GraphicsUnit.Pixel);
+                try
+                {
+                    StringFormat format = new StringFormat();
+                    format.Alignment = StringAlignment.Center;
+                    format.LineAlignment = StringAlignment.Center;
+                    g.DrawString("中", font, Brushes.White, new RectangleF(0, 0, 32, 32), format);
+                }
+                catch
+                {
+                    // Fall back to a simple white glyph if the CJK font is unavailable.
+                    g.FillRectangle(Brushes.White, 10, 10, 12, 12);
+                }
+                finally
+                {
+                    font.Dispose();
+                }
+            }
+            return bitmap;
+        }
+
         private static List<string> GetLocalIPv4Addresses()
         {
             List<string> addresses = new List<string>();
@@ -172,6 +244,14 @@ namespace BtRemoteChineseHelper
             return addresses;
         }
 
+        private static void AddLog(string message)
+        {
+            if (_panel != null)
+            {
+                try { _panel.AppendLog(message); } catch { }
+            }
+        }
+
         private static void DiscoveryLoop(UdpClient udp)
         {
             while (_running)
@@ -190,6 +270,7 @@ namespace BtRemoteChineseHelper
                         + " " + machineName;
                     byte[] bytes = Encoding.UTF8.GetBytes(reply);
                     udp.Send(bytes, bytes.Length, remote);
+                    AddLog("手机发现请求：" + remote.Address);
                 }
                 catch (SocketException)
                 {
@@ -201,7 +282,27 @@ namespace BtRemoteChineseHelper
                 }
                 catch (Exception ex)
                 {
-                    Console.Error.WriteLine("Discovery error: " + ex.Message);
+                    AddLog("发现错误：" + ex.Message);
+                }
+            }
+        }
+
+        private static void AcceptLoop(TcpListener listener)
+        {
+            while (_running)
+            {
+                try
+                {
+                    TcpClient client = listener.AcceptTcpClient();
+                    ThreadPool.QueueUserWorkItem(delegate(object state) { HandleClient((TcpClient)state); }, client);
+                }
+                catch (SocketException)
+                {
+                    if (_running) Thread.Sleep(100);
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
                 }
             }
         }
@@ -240,6 +341,7 @@ namespace BtRemoteChineseHelper
                         if (!FixedTimeEquals(parts[1], Token))
                         {
                             WriteResponse(writer, "ERR unauthorized");
+                            AddLog("已拒绝未授权连接：" + client.Client.RemoteEndPoint);
                             return;
                         }
 
@@ -257,21 +359,24 @@ namespace BtRemoteChineseHelper
                         if (TypeText(text))
                         {
                             WriteResponse(writer, "OK");
-                            Console.WriteLine(DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture)
-                                + "  Typed " + text.Length.ToString(CultureInfo.InvariantCulture)
-                                + " characters from " + client.Client.RemoteEndPoint);
+                            AddLog("已输入 " + text.Length.ToString(CultureInfo.InvariantCulture)
+                                + " 个字符，来自 " + client.Client.RemoteEndPoint);
+                            if (_dryRun)
+                            {
+                                AddLog("[dry-run] " + text.Replace("\r", "\\r").Replace("\n", "\\n"));
+                            }
                         }
                         else
                         {
                             WriteResponse(writer, "ERR injection_failed");
-                            Console.Error.WriteLine("Windows rejected the Unicode input. Make sure the target window is not elevated and the desktop is unlocked.");
+                            AddLog("Windows 拒绝了 Unicode 输入。请解锁桌面，并以与目标窗口相同的权限运行助手。");
                         }
                     }
                 }
             }
             catch (Exception ex)
             {
-                Console.Error.WriteLine("Connection error: " + ex.Message);
+                AddLog("连接错误：" + ex.Message);
             }
         }
 
@@ -299,11 +404,7 @@ namespace BtRemoteChineseHelper
 
         private static bool TypeText(string text)
         {
-            if (_dryRun)
-            {
-                Console.WriteLine("[dry-run] " + text.Replace("\r", "\\r").Replace("\n", "\\n"));
-                return true;
-            }
+            if (_dryRun) return true;
 
             lock (InjectionLock)
             {
@@ -400,5 +501,127 @@ namespace BtRemoteChineseHelper
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+        private sealed class HelperForm : Form
+        {
+            private delegate void LogDelegate(string text);
+            private readonly TextBox _log;
+
+            public HelperForm(string token, int tcpPort, int discoveryPort, List<string> addresses, bool dryRun)
+            {
+                Text = "中文直输助手";
+                FormBorderStyle = FormBorderStyle.FixedDialog;
+                MaximizeBox = false;
+                MinimizeBox = false;
+                StartPosition = FormStartPosition.CenterScreen;
+                ClientSize = new Size(430, 300);
+                BackColor = SystemColors.Window;
+                Font = new Font("Microsoft YaHei UI", 9, FontStyle.Regular, GraphicsUnit.Point);
+
+                Label title = new Label();
+                title.Text = "蓝牙遥控器 · 中文直输助手";
+                title.Font = new Font("Microsoft YaHei UI", 12, FontStyle.Bold, GraphicsUnit.Point);
+                title.ForeColor = Color.RoyalBlue;
+                title.Location = new Point(16, 12);
+                title.AutoSize = true;
+                Controls.Add(title);
+
+                Label subtitle = new Label();
+                subtitle.Text = "保持此程序运行，点任务栏托盘图标可隐藏/恢复。";
+                subtitle.ForeColor = Color.DimGray;
+                subtitle.Location = new Point(16, 38);
+                subtitle.AutoSize = true;
+                Controls.Add(subtitle);
+
+                TextBox info = new TextBox();
+                info.ReadOnly = true;
+                info.Multiline = true;
+                info.BorderStyle = BorderStyle.None;
+                info.BackColor = BackColor;
+                info.Location = new Point(16, 62);
+                info.Size = new Size(398, 82);
+                info.Text = "配对码（本次运行）：" + token + Environment.NewLine
+                    + "TCP 端口：" + tcpPort.ToString(CultureInfo.InvariantCulture)
+                    + "   发现端口：" + discoveryPort.ToString(CultureInfo.InvariantCulture) + Environment.NewLine
+                    + "本机 IPv4：" + string.Join(", ", addresses.ToArray()) + Environment.NewLine
+                    + (dryRun ? "模式：测试（只记录，不输入）" : "模式：正常（插入当前窗口）");
+                Controls.Add(info);
+
+                Label logLabel = new Label();
+                logLabel.Text = "状态";
+                logLabel.Location = new Point(16, 150);
+                logLabel.AutoSize = true;
+                Controls.Add(logLabel);
+
+                _log = new TextBox();
+                _log.ReadOnly = true;
+                _log.Multiline = true;
+                _log.ScrollBars = ScrollBars.Vertical;
+                _log.BackColor = SystemColors.ControlLightLight;
+                _log.Location = new Point(16, 170);
+                _log.Size = new Size(398, 82);
+                _log.Text = "已启动。请在手机键盘面板点“中”，然后输入中文。" + Environment.NewLine
+                    + "Windows 防火墙询问时，请仅允许“专用网络”。" + Environment.NewLine;
+                Controls.Add(_log);
+
+                Button hideButton = new Button();
+                hideButton.Text = "隐藏到托盘";
+                hideButton.Location = new Point(238, 262);
+                hideButton.Size = new Size(90, 28);
+                hideButton.Click += delegate(object sender, EventArgs e) { HideToTray(); };
+                Controls.Add(hideButton);
+
+                Button exitButton = new Button();
+                exitButton.Text = "退出";
+                exitButton.Location = new Point(334, 262);
+                exitButton.Size = new Size(80, 28);
+                exitButton.Click += delegate(object sender, EventArgs e) { ExitApplication(); };
+                Controls.Add(exitButton);
+            }
+
+            public void AppendLog(string text)
+            {
+                if (IsDisposed) return;
+                if (InvokeRequired)
+                {
+                    try { BeginInvoke(new LogDelegate(AppendLog), text); } catch { }
+                    return;
+                }
+                _log.AppendText(DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture) + "  " + text + Environment.NewLine);
+                _log.SelectionStart = _log.TextLength;
+                _log.ScrollToCaret();
+            }
+
+            public void HideToTray()
+            {
+                bool wasVisible = Visible;
+                Hide();
+                ShowInTaskbar = false;
+                if (_tray != null && wasVisible)
+                {
+                    _tray.ShowBalloonTip(1500, "中文直输助手", "已隐藏到任务栏托盘，双击图标可恢复。", ToolTipIcon.Info);
+                }
+            }
+
+            protected override void OnResize(EventArgs e)
+            {
+                base.OnResize(e);
+                if (WindowState == FormWindowState.Minimized)
+                {
+                    WindowState = FormWindowState.Normal;
+                    HideToTray();
+                }
+            }
+
+            protected override void OnFormClosing(FormClosingEventArgs e)
+            {
+                base.OnFormClosing(e);
+                if (!_exiting)
+                {
+                    e.Cancel = true;
+                    HideToTray();
+                }
+            }
+        }
     }
 }
