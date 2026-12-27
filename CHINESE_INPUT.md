@@ -10,7 +10,7 @@
 
 ## 快速开始
 
-1. 在电脑上运行 [`helper/BtRemoteChineseHelper.exe`](helper/BtRemoteChineseHelper.exe)。程序会打开一个控制台窗口，并显示本次连接的配对码和本机 IP。
+1. 在电脑上运行 [`helper/BtRemoteChineseHelper.exe`](helper/BtRemoteChineseHelper.exe)。程序会打开一个小面板，显示本次连接的配对码和本机 IP；点“隐藏到托盘”或右上角关闭即可收到任务栏托盘图标，双击托盘图标可恢复，托盘菜单也可退出或复制配对码。
    - 如果 Windows 防火墙询问是否允许网络访问，请只勾选 **专用网络（Private）**。
    - 这是未签名的自编译程序；如果不想运行二进制文件，可以用 [`helper/build-helper.cmd`](helper/build-helper.cmd) 从同目录的 C# 源码重新编译。
 2. 让手机和电脑连接同一个 Wi-Fi（同一局域网，路由器不要开启“客户端隔离”）。
@@ -23,10 +23,10 @@
 
 ## 文件说明
 
-- [`helper/BtRemoteChineseHelper.cs`](helper/BtRemoteChineseHelper.cs)：Windows 助手源码。
-- [`helper/BtRemoteChineseHelper.exe`](helper/BtRemoteChineseHelper.exe)：已编译的 Windows 助手（需要 .NET Framework 4.x，Windows 10/11 自带）。
+- [`helper/BtRemoteChineseHelper.cs`](helper/BtRemoteChineseHelper.cs)：Windows 托盘助手源码（WinForms，无控制台窗口）。
+- [`helper/BtRemoteChineseHelper.exe`](helper/BtRemoteChineseHelper.exe)：已编译的 Windows 托盘助手（需要 .NET Framework 4.x，Windows 10/11 自带）。
 - [`patches/0004-chinese-input.patch`](patches/0004-chinese-input.patch)：Android 端的全部改动。
-- [`.github/workflows/chinese-input-apk.yml`](.github/workflows/chinese-input-apk.yml)：自动测试、编译 debug APK，并上传构建产物。
+- [`.github/workflows/chinese-input-apk.yml`](.github/workflows/chinese-input-apk.yml)：自动测试、编译并压缩混淆后的 release APK，并上传构建产物。
 
 ## 工作方式
 
@@ -43,7 +43,8 @@
 - 如果目标应用以管理员身份运行，而助手没有以管理员身份运行，Windows 会阻止模拟输入；此时请以相同权限运行助手。
 - 手机和电脑必须在同一局域网，且允许 UDP 广播和 TCP 入站。部分访客 Wi-Fi 或开启了 AP 隔离的路由器会拦截广播，这时无法自动发现。
 - 该模式发送的是文字，不会触发电脑输入法的候选词界面；这是“直接插入文字”，不是“把手机输入法变成电脑输入法”。
-- 当前构建为 debug 签名，方便直接侧载；如需上架或长期分发，请使用自己的 release 签名。
+- 当前 CI 用 Android SDK 自带的 debug keystore 为 release 包签名，以方便直接侧载；这是公开测试密钥，不适合正式分发。如果未来 CI 换机器重新生成 debug keystore，旧 APK 需要先卸载再安装。长期分发请使用自己的 release 签名和密钥库。
+- Debug 构建关闭了 R8 压缩和资源收缩，dex 未压缩，体积约 74 MB；CI 产出的 release 构建启用了混淆/资源收缩，体积会明显减小。
 
 ## 开发与验证
 
