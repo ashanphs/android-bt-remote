@@ -1,12 +1,15 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: ashanphs <ashanphs@users.noreply.github.com>
-Date: Sun, 27 Dec 2026 15:00:00 +0800
-Subject: [PATCH] Add Chinese direct input via optional PC helper
+Date: Tue, 29 Dec 2026 17:00:00 +0800
+Subject: [PATCH] Connect Chinese direct input automatically
 
-Add a Chinese direct-input toggle to the virtual keyboard sheet. It discovers
-BtRemoteChineseHelper.exe on the local network over UDP, sends UTF-8 text over
-TCP, and lets the Windows helper insert it with SendInput Unicode events. The
-existing Bluetooth HID keyboard/mouse behavior is unchanged.
+Discover the optional Windows tray helper as soon as the virtual keyboard
+panel opens, so Chinese can be typed immediately without tapping the
+Chinese input button first. Keep the button for manual retry/disconnect.
+
+The helper listens on the local network over UDP and accepts UTF-8 text
+over TCP. It inserts the text with SendInput Unicode events. Existing
+Bluetooth HID keyboard/mouse behavior is unchanged.
 
 diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
 --- a/app/src/main/AndroidManifest.xml
@@ -233,7 +236,7 @@ diff --git a/app/src/main/java/com/atharok/btremote/ui/views/keyboard/VirtualKey
  
  @Composable
  fun VirtualKeyboardModalBottomSheet(
-@@ -60,22 +75,95 @@
+@@ -60,22 +75,103 @@
          val focusRequester = remember { FocusRequester() }
          val textState = remember { mutableStateOf("") }
          val directInputState = remember { mutableStateOf(false) }
@@ -247,11 +250,7 @@ diff --git a/app/src/main/java/com/atharok/btremote/ui/views/keyboard/VirtualKey
 +        val connectingMessage = stringResource(R.string.chinese_input_connecting)
 +        val notFoundMessage = stringResource(R.string.chinese_input_not_found)
 +        val failedMessage = stringResource(R.string.chinese_input_failed)
- 
-         LaunchedEffect(Unit) {
-             focusRequester.requestFocus()
-         }
- 
++
 +        fun sendTextAndClear(text: String, shouldSendEnter: Boolean) {
 +            val endpoint = chineseEndpoint
 +            if (endpoint == null) {
@@ -277,14 +276,8 @@ diff --git a/app/src/main/java/com/atharok/btremote/ui/views/keyboard/VirtualKey
 +            }
 +        }
 +
-+        fun toggleChineseInput() {
++        fun discoverChineseInput() {
 +            if (chineseConnecting || chineseSending) return
-+            if (chineseEndpoint != null) {
-+                chineseEndpoint = null
-+                chineseMessage = null
-+                chineseError = false
-+                return
-+            }
 +
 +            directInputState.value = false
 +            chineseConnecting = true
@@ -303,6 +296,24 @@ diff --git a/app/src/main/java/com/atharok/btremote/ui/views/keyboard/VirtualKey
 +            }
 +        }
 +
++        fun toggleChineseInput() {
++            if (chineseConnecting || chineseSending) return
++            if (chineseEndpoint != null) {
++                chineseEndpoint = null
++                chineseMessage = null
++                chineseError = false
++                return
++            }
++            discoverChineseInput()
++        }
+ 
+         LaunchedEffect(Unit) {
+             focusRequester.requestFocus()
++            // The helper stays in the tray on the PC, so connect as soon as the
++            // keyboard opens: typing Chinese needs no extra tap on the 中 button.
++            discoverChineseInput()
+         }
+ 
          StatelessKeyboardView(
 -            mustClearInputField = mustClearInputField,
              focusRequester = focusRequester,
@@ -332,7 +343,7 @@ diff --git a/app/src/main/java/com/atharok/btremote/ui/views/keyboard/VirtualKey
              virtualKeyboardLayout = virtualKeyboardLayout,
              modifier = Modifier
                  .fillMaxWidth()
-@@ -87,7 +175,6 @@
+@@ -87,7 +183,6 @@
  
  @Composable
  private fun StatelessKeyboardView(
@@ -340,7 +351,7 @@ diff --git a/app/src/main/java/com/atharok/btremote/ui/views/keyboard/VirtualKey
      focusRequester: FocusRequester,
      text: String,
      onTextChange: (String) -> Unit,
-@@ -95,6 +182,12 @@
+@@ -95,6 +190,12 @@
      sendTextReport: (String, Boolean) -> Unit,
      directInputMode: Boolean,
      onDirectInputModeChange: (Boolean) -> Unit,
@@ -353,7 +364,7 @@ diff --git a/app/src/main/java/com/atharok/btremote/ui/views/keyboard/VirtualKey
      virtualKeyboardLayout: VirtualKeyboardLayout,
      modifier: Modifier = Modifier
  ) {
-@@ -111,6 +204,7 @@
+@@ -111,6 +212,7 @@
          ) {
              IconButton(
                  onClick = { onDirectInputModeChange(!directInputMode) },
@@ -361,7 +372,7 @@ diff --git a/app/src/main/java/com/atharok/btremote/ui/views/keyboard/VirtualKey
                  modifier = Modifier.weight(1f)
              ) {
                  Icon(
-@@ -118,6 +212,29 @@
+@@ -118,6 +220,29 @@
                      contentDescription = stringResource(id = R.string.direct_input),
                      tint = if (directInputMode) MaterialTheme.colorScheme.primary else LocalContentColor.current
                  )
@@ -391,7 +402,7 @@ diff --git a/app/src/main/java/com/atharok/btremote/ui/views/keyboard/VirtualKey
              }
  
              OutlinedTextField(
-@@ -148,11 +265,8 @@
+@@ -148,11 +273,8 @@
                  ),
                  keyboardActions = KeyboardActions(
                      onDone = {
@@ -404,7 +415,7 @@ diff --git a/app/src/main/java/com/atharok/btremote/ui/views/keyboard/VirtualKey
                          }
                      }
                  )
-@@ -160,14 +274,11 @@
+@@ -160,14 +282,11 @@
  
              IconButton(
                  onClick = {
@@ -421,7 +432,7 @@ diff --git a/app/src/main/java/com/atharok/btremote/ui/views/keyboard/VirtualKey
                  modifier = Modifier.weight(1f).fillMaxWidth(),
                  shape = CircleShape
              ) {
-@@ -176,6 +287,14 @@
+@@ -176,6 +295,14 @@
                      contentDescription = stringResource(id = R.string.send)
                  )
              }
@@ -446,8 +457,8 @@ diff --git a/app/src/main/res/values-zh-rCN/strings.xml b/app/src/main/res/value
 +    <string name="direct_input">直接输入</string>
 +    <string name="chinese_input">中文直输（电脑助手）</string>
 +    <string name="chinese_input_connecting">正在查找电脑端助手…</string>
-+    <string name="chinese_input_connected">中文直输已连接：%1$s</string>
-+    <string name="chinese_input_not_found">未找到电脑端助手。请先在电脑上运行 BtRemoteChineseHelper.exe，并让手机和电脑连接同一 Wi-Fi，然后再次点击“中”。</string>
++    <string name="chinese_input_connected">中文直输已自动连接：%1$s</string>
++    <string name="chinese_input_not_found">未找到电脑端助手。请确认电脑上的 BtRemoteChineseHelper.exe 正在运行、手机和电脑连接同一 Wi-Fi，然后点击“中”重试。</string>
 +    <string name="chinese_input_failed">发送失败。请再次点击“中”重新连接后重试。</string>
  </resources>
 diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
@@ -459,8 +470,8 @@ diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strin
      <string name="direct_input">Direct Input</string>
 +    <string name="chinese_input">Chinese direct input (PC helper)</string>
 +    <string name="chinese_input_connecting">Looking for the PC helper…</string>
-+    <string name="chinese_input_connected">Chinese direct input: %1$s</string>
-+    <string name="chinese_input_not_found">PC helper not found. Run BtRemoteChineseHelper.exe on the PC, connect both devices to the same Wi-Fi, and tap 中 again.</string>
++    <string name="chinese_input_connected">Chinese direct input connected automatically: %1$s</string>
++    <string name="chinese_input_not_found">PC helper not found. Make sure BtRemoteChineseHelper.exe is running on the PC and both devices use the same Wi-Fi, then tap 中 to retry.</string>
 +    <string name="chinese_input_failed">Send failed. Tap 中 to reconnect, then try again.</string>
      <string name="send">Send</string>
      <string name="enter">Enter</string>
