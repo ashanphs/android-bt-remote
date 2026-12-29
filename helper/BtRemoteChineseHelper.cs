@@ -26,6 +26,8 @@ namespace BtRemoteChineseHelper
         private const string DiscoveryRequest = "BTREMOTE_DISCOVER_V1";
         private const string DiscoveryPrefix = "BTREMOTE_HELPER_V1 ";
         private const int MaxLineLength = 2 * 1024 * 1024;
+        private const string InstanceMutexName = @"Local\BtRemoteChineseHelper.SingleInstance.v1";
+        private const string ShowPanelEventName = @"Local\BtRemoteChineseHelper.ShowPanel.v1";
 
         private static readonly object InjectionLock = new object();
         private static readonly string Token = CreateToken();
@@ -40,12 +42,36 @@ namespace BtRemoteChineseHelper
         private static UdpClient _udpClient;
         private static HelperForm _panel;
         private static NotifyIcon _tray;
+        private static EventWaitHandle _showPanelEvent;
+        private static Mutex _instanceMutex;
 
         [STAThread]
         private static int Main(string[] args)
         {
             _dryRun = Array.IndexOf(args, "--dry-run") >= 0;
-            bool startHidden = Array.IndexOf(args, "--tray") >= 0;
+            bool startHidden = Array.IndexOf(args, "--show") < 0;
+
+            bool createdNew;
+            _instanceMutex = new Mutex(true, InstanceMutexName, out createdNew);
+            if (!createdNew)
+            {
+                // A second launch should not raise a port-conflict dialog. Ask the
+                // existing tray instance to show its panel and exit quietly.
+                _instanceMutex.Dispose();
+                try
+                {
+                    using (EventWaitHandle existing = EventWaitHandle.OpenExisting(ShowPanelEventName))
+                    {
+                        existing.Set();
+                    }
+                }
+                catch
+                {
+                    // The first instance is still starting or is already exiting.
+                }
+                return 0;
+            }
+            _showPanelEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowPanelEventName);
 
             _tcpListener = StartTcpListener();
             if (_tcpListener == null)
@@ -93,6 +119,30 @@ namespace BtRemoteChineseHelper
             MenuItem exitItem = new MenuItem("退出", delegate(object sender, EventArgs e) { ExitApplication(); });
             _tray.ContextMenu = new ContextMenu(new MenuItem[] { openItem, copyItem, exitItem });
 
+            // Ensure the form has a message-loop handle before another launch can
+            // ask it to surface. Accessing Handle does not make the window visible.
+            IntPtr panelHandle = _panel.Handle;
+
+            Thread showThread = new Thread(delegate()
+            {
+                while (_running)
+                {
+                    try
+                    {
+                        if (_showPanelEvent.WaitOne(500))
+                        {
+                            try { _panel.BeginInvoke(new Action(ShowPanel)); } catch { }
+                        }
+                    }
+                    catch
+                    {
+                        break;
+                    }
+                }
+            });
+            showThread.IsBackground = true;
+            showThread.Start();
+
             Thread udpThread = new Thread(delegate() { DiscoveryLoop(_udpClient); });
             udpThread.IsBackground = true;
             udpThread.Start();
@@ -108,9 +158,21 @@ namespace BtRemoteChineseHelper
             else
             {
                 _panel.ShowInTaskbar = false;
+                _tray.ShowBalloonTip(2500, "中文直输助手", "已在任务栏托盘运行，双击“中”图标可打开面板。", ToolTipIcon.Info);
             }
 
             Application.Run();
+            try
+            {
+                if (_showPanelEvent != null)
+                {
+                    _showPanelEvent.Set();
+                    _showPanelEvent.Close();
+                }
+            }
+            catch { }
+            try { _instanceMutex.ReleaseMutex(); } catch { }
+            try { _instanceMutex.Dispose(); } catch { }
             return 0;
         }
 
@@ -119,6 +181,7 @@ namespace BtRemoteChineseHelper
             if (_exiting) return;
             try
             {
+                _panel.ShowInTaskbar = true;
                 _panel.Show();
                 _panel.WindowState = FormWindowState.Normal;
                 _panel.BringToFront();
@@ -560,7 +623,7 @@ namespace BtRemoteChineseHelper
                 _log.BackColor = SystemColors.ControlLightLight;
                 _log.Location = new Point(16, 170);
                 _log.Size = new Size(398, 82);
-                _log.Text = "已启动。请在手机键盘面板点“中”，然后输入中文。" + Environment.NewLine
+                _log.Text = "已启动。手机键盘面板会自动连接，打开后直接输入中文即可。" + Environment.NewLine
                     + "Windows 防火墙询问时，请仅允许“专用网络”。" + Environment.NewLine;
                 Controls.Add(_log);
 
