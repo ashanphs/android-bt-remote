@@ -5,32 +5,31 @@
 这个 fork 增加了一个可选的 **中文直输** 模式：
 
 - 蓝牙键盘、鼠标、媒体控制仍然使用原来的 HID，无需电脑端软件。
-- 需要把汉字、中文标点、emoji 等 Unicode 文本直接输入电脑时，在手机键盘面板点一下 **中**，手机就会通过同一局域网把文字发给一个很小的 Windows 助手。
+- 打开手机键盘面板后会自动连接电脑上的 Windows 助手，不需要再点 **中**；输入文字后点发送，汉字、中文标点、emoji 等 Unicode 文本会通过同一局域网发给助手。
 - Windows 助手用 `SendInput(KEYEVENTF_UNICODE)` 把文字插入当前活动窗口，不依赖电脑端输入法，也不限于是哪个应用。
 
 ## 快速开始
 
-1. 在电脑上运行 [`helper/BtRemoteChineseHelper.exe`](helper/BtRemoteChineseHelper.exe)。程序会打开一个小面板，显示本次连接的配对码和本机 IP；点“隐藏到托盘”或右上角关闭即可收到任务栏托盘图标，双击托盘图标可恢复，托盘菜单也可退出或复制配对码。
+1. 双击运行 [`helper/BtRemoteChineseHelper.exe`](helper/BtRemoteChineseHelper.exe)。程序**直接隐藏到任务栏托盘**，不弹出控制台或面板，只出现启动提示和托盘里的蓝色“中”图标。需要查看配对码或状态时，双击托盘图标打开小面板；点“隐藏到托盘”或右上角关闭会收回托盘，托盘菜单也可退出或复制配对码。
    - 如果 Windows 防火墙询问是否允许网络访问，请只勾选 **专用网络（Private）**。
    - 这是未签名的自编译程序；如果不想运行二进制文件，可以用 [`helper/build-helper.cmd`](helper/build-helper.cmd) 从同目录的 C# 源码重新编译。
 2. 让手机和电脑连接同一个 Wi-Fi（同一局域网，路由器不要开启“客户端隔离”）。
-3. 手机照常通过蓝牙连接电脑，打开 Remote 的键盘面板（普通虚拟键盘）。
-4. 点一下输入框左侧的 **中**。状态显示“中文直输已连接：电脑名”后，用手机自己的中文输入法打字。
-5. 点发送图标，只发送文字；点输入法键盘上的“完成 / Done”，发送文字后再发送回车。
-6. 再点一次 **中** 可断开中文直输，回到纯蓝牙 HID 模式。
+3. 手机照常通过蓝牙连接电脑后，直接打开 Remote 的键盘面板（普通虚拟键盘）。面板打开时会自动查找并连接托盘助手，状态显示“中文直输已自动连接：电脑名”后，用手机自己的中文输入法打字即可。
+4. 点发送图标，只发送文字；点输入法键盘上的“完成 / Done”，发送文字后再发送回车。
+5. 如果自动查找失败，可以点键盘面板里的 **中** 手动重试；连接成功后再点 **中** 可断开，回到纯蓝牙 HID 模式。切换到左侧的“直接输入”图标也会暂停使用中文直输。
 
 电脑上的鼠标、键盘焦点需要位于你要输入文字的那个窗口。中文直输和蓝牙 HID 可以同时使用。
 
 ## 文件说明
 
-- [`helper/BtRemoteChineseHelper.cs`](helper/BtRemoteChineseHelper.cs)：Windows 托盘助手源码（WinForms，无控制台窗口）。
-- [`helper/BtRemoteChineseHelper.exe`](helper/BtRemoteChineseHelper.exe)：已编译的 Windows 托盘助手（需要 .NET Framework 4.x，Windows 10/11 自带）。
+- [`helper/BtRemoteChineseHelper.cs`](helper/BtRemoteChineseHelper.cs)：Windows 托盘助手源码（WinForms，无控制台窗口，默认后台驻留托盘）。
+- [`helper/BtRemoteChineseHelper.exe`](helper/BtRemoteChineseHelper.exe)：已编译的 Windows 托盘助手（需要 .NET Framework 4.x，Windows 10/11 自带）。重复双击不会弹出端口冲突窗口，而是唤醒正在运行的托盘面板。
 - [`patches/0004-chinese-input.patch`](patches/0004-chinese-input.patch)：Android 端的全部改动。
 - [`.github/workflows/chinese-input-apk.yml`](.github/workflows/chinese-input-apk.yml)：自动测试、编译并压缩混淆后的 release APK，并上传构建产物。
 
 ## 工作方式
 
-1. 点 **中** 后，App 在局域网 UDP `39877` 端口广播 `BTREMOTE_DISCOVER_V1`。
+1. 手机键盘面板一打开，App 就自动在局域网 UDP `39877` 端口广播 `BTREMOTE_DISCOVER_V1`，无需先点 **中**。
 2. Windows 助手回复 TCP 端口、一次性随机配对码和电脑名；App 选取第一个响应的助手。
 3. App 通过 TCP 把 `BTREMOTE1 <配对码> <UTF-8 文本的 Base64>` 发送给助手，助手用 `OK` 或 `ERR ...` 回复。
 4. 助手把 Unicode 字符逐个用 `SendInput` 插入当前窗口。换行、Tab、退格分别映射为回车、Tab、退格。
@@ -56,7 +55,7 @@ cd src
 
 # Windows 助手（在 Windows 上）
 helper\build-helper.cmd
-helper\BtRemoteChineseHelper.exe --dry-run
+helper\BtRemoteChineseHelper.exe --show --dry-run
 ```
 
-`ChineseInputProtocolTest` 覆盖 Unicode Base64 编码与发现包解析；helper 的 `--dry-run` 会打印收到的文本而不注入，便于排查网络问题。
+`ChineseInputProtocolTest` 覆盖 Unicode Base64 编码与发现包解析；默认双击助手会直接隐藏在托盘，`--show` 可在调试时打开面板，`--dry-run` 只在面板日志里记录收到的文本而不注入，便于排查网络问题。

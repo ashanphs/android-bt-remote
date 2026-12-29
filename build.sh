@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
-VERSION_CODE="8"
-VERSION_NAME="0.0.8-zh.1"
+VERSION_CODE="9"
+VERSION_NAME="0.0.8-zh.2"
 APPLICATION_ID="io.github.ashanphs.btremote"
 SOURCE_URL="https://github.com/ashanphs/android-bt-remote"
 

@@ -1,6 +1,6 @@
 # Bluetooth HID Remote for Android
 
-> **本 fork 新增中文直输**：点键盘面板里的 **中**，用手机自带中文输入法打字，通过可选的 Windows 小助手把汉字、标点和 emoji 直接插入电脑当前窗口。蓝牙鼠标/键盘仍走 HID，无需电脑端程序。详见 [CHINESE_INPUT.md](CHINESE_INPUT.md)。
+> **本 fork 新增中文直输**：打开手机键盘面板会自动连接电脑上的 Windows 托盘助手，无需再点 **中**；用手机自带中文输入法打字，即可把汉字、标点和 emoji 直接插入电脑当前窗口。蓝牙鼠标/键盘仍走 HID，无需电脑端程序。详见 [CHINESE_INPUT.md](CHINESE_INPUT.md)。
 
 [![Stars](https://img.shields.io/github/stars/jqssun/android-bt-remote?label=stars&logo=GitHub)](https://github.com/jqssun/android-bt-remote)
 [![GitHub](https://img.shields.io/github/downloads/jqssun/android-bt-remote/total?label=GitHub&logo=GitHub)](https://github.com/jqssun/android-bt-remote/releases)
